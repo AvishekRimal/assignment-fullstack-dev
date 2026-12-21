@@ -1,6 +1,6 @@
 # TaskFlow — Project & Task Management System
 
-TaskFlow is a full-stack project and task management application built with **Node.js + TypeScript**, **React + Vite + TypeScript**, **PostgreSQL + Sequelize ORM**, and **RabbitMQ** for asynchronous, fault-tolerant event processing.
+TaskFlow is a full-stack project and task management application built with **Node.js + TypeScript**, **Next.js (App Router) + TypeScript**, **PostgreSQL + Sequelize ORM**, and **RabbitMQ** for asynchronous, fault-tolerant event processing.
 
 ---
 
@@ -30,7 +30,7 @@ TaskFlow is a full-stack project and task management application built with **No
 ```
 assignment-fullstack-dev/
 ├── backend/              # Express + TypeScript + Sequelize + RabbitMQ API & worker
-├── frontend/             # React + Vite + TypeScript + Tailwind CSS web app
+├── frontend/             # Next.js (App Router) + TypeScript + Tailwind CSS web app
 ├── docker-compose.yml    # PostgreSQL + RabbitMQ + optional full-stack app profile
 ├── .env.example          # Root environment template
 └── package.json          # Convenience workspace scripts
@@ -78,7 +78,7 @@ assignment-fullstack-dev/
    ```
 
 7. **Open the apps**
-   - Frontend: `http://localhost:5173`
+   - Frontend: `http://localhost:3000`
    - Backend API: `http://localhost:5000/api/v1`
    - Swagger UI: `http://localhost:5000/api/docs`
    - OpenAPI JSON: `http://localhost:5000/api/docs.json`
@@ -94,7 +94,7 @@ See [`.env.example`](.env.example), [`backend/.env.example`](backend/.env.exampl
 |---|---|---|
 | `NODE_ENV` | `development` / `production` / `test` | `development` |
 | `PORT` | Backend HTTP port | `5000` |
-| `CORS_ORIGIN` | Allowed comma-separated frontend origins | `http://localhost:5173` |
+| `CORS_ORIGIN` | Allowed comma-separated frontend origins | `http://localhost:3000` |
 | `LOG_LEVEL` | Winston log level | `debug` |
 | `DATABASE_URL` | Full PostgreSQL connection string (overrides individual `POSTGRES_*` vars) | `postgres://taskflow_user:taskflow_password@localhost:5432/taskflow` |
 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | PostgreSQL connection parameters | see `.env.example` |
@@ -107,7 +107,8 @@ See [`.env.example`](.env.example), [`backend/.env.example`](backend/.env.exampl
 | `DUE_REMINDER_INTERVAL_MS` | Interval for scanning due/overdue tasks | `300000` (5 min) |
 | `DUE_REMINDER_WINDOW_HOURS` | Lookahead window for `due_soon` alerts | `24` |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Optional SMTP credentials. If `SMTP_HOST` is blank, emails are logged cleanly in dev mode. | blank |
-| `VITE_API_BASE_URL` | Frontend API base URL | `http://localhost:5000/api/v1` |
+| `NEXT_PUBLIC_API_BASE_URL` | Frontend public API base URL (browser requests) | `http://localhost:5000/api/v1` |
+| `BACKEND_INTERNAL_URL` | Internal backend URL for Next.js server rewrites | `http://localhost:5000` |
 
 ---
 
@@ -283,7 +284,7 @@ cp .env.example .env
 docker compose --profile app up -d --build
 ```
 Services started:
-- **Frontend (Nginx):** `http://localhost:8080`
+- **Frontend (Next.js standalone):** `http://localhost:3000`
 - **Backend API:** `http://localhost:5000/api/v1` (automatically runs migrations & seeders on boot)
 - **Standalone Worker:** consumes RabbitMQ events independently from the API
 - **Swagger UI:** `http://localhost:5000/api/docs`
@@ -320,6 +321,6 @@ After running `npm run db:seed`, the following demo accounts are available (pass
 ### Scripts & Verification
 ```bash
 npm run typecheck      # Strict TypeScript check on backend & frontend
-npm run build          # Compile backend (tsc) & frontend (vite build)
+npm run build          # Compile backend (tsc) & frontend (next build)
 npm run test:backend   # Run backend unit tests (Node test runner + tsx)
 ```
