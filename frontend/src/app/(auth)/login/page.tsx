@@ -6,7 +6,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Workflow, Loader2 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { getApiErrorMessage } from '@/api/client';
-import { Spinner } from '@/components/ui/Primitives';
+import { PasswordInput, Spinner } from '@/components/ui/Primitives';
 
 function LoginForm() {
   const { login } = useAuth();
@@ -79,11 +79,9 @@ function LoginForm() {
               <label htmlFor="password" className="block text-sm font-medium text-slate-700 mb-1">
                 Password
               </label>
-              <input
+              <PasswordInput
                 id="password"
-                type="password"
                 autoComplete="current-password"
-                className="input-field"
                 placeholder="••••••••"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

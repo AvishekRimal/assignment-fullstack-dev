@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { Workflow, Loader2 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { getApiErrorMessage } from '@/api/client';
+import { PasswordInput } from '@/components/ui/Primitives';
 
 export default function RegisterPage() {
   const { register } = useAuth();
@@ -102,11 +103,9 @@ export default function RegisterPage() {
               <label htmlFor="password" className="block text-sm font-medium text-slate-700 mb-1">
                 Password
               </label>
-              <input
+              <PasswordInput
                 id="password"
-                type="password"
                 autoComplete="new-password"
-                className="input-field"
                 placeholder="At least 8 characters, letters & numbers"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -118,11 +117,9 @@ export default function RegisterPage() {
               <label htmlFor="confirmPassword" className="block text-sm font-medium text-slate-700 mb-1">
                 Confirm password
               </label>
-              <input
+              <PasswordInput
                 id="confirmPassword"
-                type="password"
                 autoComplete="new-password"
-                className="input-field"
                 placeholder="Repeat password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}

@@ -1,7 +1,7 @@
 'use client';
 
-import React from 'react';
-import { Loader2, X, ChevronLeft, ChevronRight, AlertTriangle } from 'lucide-react';
+import React, { useState } from 'react';
+import { Loader2, X, ChevronLeft, ChevronRight, AlertTriangle, Eye, EyeOff } from 'lucide-react';
 import { PaginationMeta, ProjectStatus, TaskPriority, TaskStatus } from '@/types';
 
 export function Spinner({ label }: { label?: string }) {
@@ -183,6 +183,32 @@ export function Avatar({ name, size = 'md' }: { name: string; size?: 'sm' | 'md'
     >
       {initials || '?'}
     </span>
+  );
+}
+
+export function PasswordInput({
+  className = '',
+  ...props
+}: Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className="relative">
+      <input
+        {...props}
+        type={visible ? 'text' : 'password'}
+        className={`input-field pr-10 ${className}`.trim()}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((prev) => !prev)}
+        className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-600 focus:outline-none"
+        aria-label={visible ? 'Hide password' : 'Show password'}
+        aria-pressed={visible}
+      >
+        {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+      </button>
+    </div>
   );
 }
 
