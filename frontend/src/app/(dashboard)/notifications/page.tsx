@@ -7,11 +7,13 @@ import { notificationApi, taskApi } from '@/api/services';
 import { getApiErrorMessage } from '@/api/client';
 import { NotificationItem } from '@/types';
 import { useAuth } from '@/context/AuthContext';
+import { useNotifications } from '@/context/NotificationContext';
 import { useToast } from '@/context/ToastContext';
 import { EmptyState, ErrorBanner, Spinner, formatDateTime } from '@/components/ui/Primitives';
 
 export default function NotificationsPage() {
   const { user } = useAuth();
+  const { setUnreadCount: setGlobalUnreadCount } = useNotifications();
   const toast = useToast();
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -26,12 +28,13 @@ export default function NotificationsPage() {
       const res = await notificationApi.list({ unreadOnly, limit: 50 });
       setItems(res.items);
       setUnreadCount(res.unreadCount);
+      setGlobalUnreadCount(res.unreadCount);
     } catch (err) {
       setError(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [unreadOnly]);
+  }, [unreadOnly, setGlobalUnreadCount]);
 
   useEffect(() => {
     void load();
