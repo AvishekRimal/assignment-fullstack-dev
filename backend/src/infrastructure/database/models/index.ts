@@ -26,6 +26,7 @@ export type NotificationTypeValue =
   | 'TASK_DUE_SOON'
   | 'TASK_OVERDUE'
   | 'TASK_STATUS_CHANGED';
+export type OutboxEventStatusValue = 'PENDING' | 'SENT' | 'FAILED';
 
 export class UserModel extends Model<
   InferAttributes<UserModel>,
@@ -144,6 +145,7 @@ export class NotificationModel extends Model<
   declare message: string;
   declare isRead: CreationOptional<boolean>;
   declare eventId: CreationOptional<string | null>;
+  declare emailSentAt: CreationOptional<Date | null>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
@@ -159,6 +161,23 @@ export class ProcessedEventModel extends Model<
   declare eventType: string;
   declare consumerName: string;
   declare processedAt: CreationOptional<Date>;
+}
+
+export class OutboxEventModel extends Model<
+  InferAttributes<OutboxEventModel>,
+  InferCreationAttributes<OutboxEventModel>
+> {
+  declare id: CreationOptional<string>;
+  declare eventId: string;
+  declare eventType: string;
+  declare payload: Record<string, unknown>;
+  declare status: CreationOptional<OutboxEventStatusValue>;
+  declare attempts: CreationOptional<number>;
+  declare lastError: CreationOptional<string | null>;
+  declare nextAttemptAt: CreationOptional<Date>;
+  declare sentAt: CreationOptional<Date | null>;
+  declare createdAt: CreationOptional<Date>;
+  declare updatedAt: CreationOptional<Date>;
 }
 
 UserModel.init(
@@ -508,6 +527,12 @@ NotificationModel.init(
       allowNull: true,
       field: 'event_id',
     },
+    emailSentAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+      defaultValue: null,
+      field: 'email_sent_at',
+    },
     createdAt: {
       type: DataTypes.DATE,
       allowNull: false,
@@ -557,6 +582,73 @@ ProcessedEventModel.init(
     modelName: 'ProcessedEvent',
     underscored: true,
     timestamps: false,
+  }
+);
+
+OutboxEventModel.init(
+  {
+    id: {
+      type: DataTypes.UUID,
+      defaultValue: DataTypes.UUIDV4,
+      primaryKey: true,
+    },
+    eventId: {
+      type: DataTypes.STRING(255),
+      allowNull: false,
+      unique: true,
+      field: 'event_id',
+    },
+    eventType: {
+      type: DataTypes.STRING(120),
+      allowNull: false,
+      field: 'event_type',
+    },
+    payload: {
+      type: DataTypes.JSONB,
+      allowNull: false,
+    },
+    status: {
+      type: DataTypes.ENUM('PENDING', 'SENT', 'FAILED'),
+      allowNull: false,
+      defaultValue: 'PENDING',
+    },
+    attempts: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
+    lastError: {
+      type: DataTypes.TEXT,
+      allowNull: true,
+      field: 'last_error',
+    },
+    nextAttemptAt: {
+      type: DataTypes.DATE,
+      allowNull: false,
+      defaultValue: DataTypes.NOW,
+      field: 'next_attempt_at',
+    },
+    sentAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+      field: 'sent_at',
+    },
+    createdAt: {
+      type: DataTypes.DATE,
+      allowNull: false,
+      field: 'created_at',
+    },
+    updatedAt: {
+      type: DataTypes.DATE,
+      allowNull: false,
+      field: 'updated_at',
+    },
+  },
+  {
+    sequelize,
+    tableName: 'outbox_events',
+    modelName: 'OutboxEvent',
+    underscored: true,
   }
 );
 
@@ -692,4 +784,5 @@ export const models = {
   TaskActivityModel,
   NotificationModel,
   ProcessedEventModel,
+  OutboxEventModel,
 };

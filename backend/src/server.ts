@@ -14,16 +14,23 @@ async function bootstrap(): Promise<void> {
   // Connect RabbitMQ gracefully so transient broker outages do not prevent API startup
   try {
     await rabbitMQ.connect();
-    if (env.RABBITMQ_RUN_CONSUMER_IN_PROCESS) {
-      await container.infrastructure.notificationConsumer.start();
-    }
   } catch (error) {
-    logger.warn('RabbitMQ not ready during startup; API will still serve requests and retry on publish', {
+    logger.warn('RabbitMQ not ready during startup; API will still serve requests and reconnect automatically', {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+  if (env.RABBITMQ_RUN_CONSUMER_IN_PROCESS) {
+    try {
+      await container.infrastructure.notificationConsumer.start();
+    } catch (error) {
+      logger.warn('RabbitMQ consumer initial subscribe failed; reconnect handler registered', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
-  // Start periodic due-date reminder scheduler
+  // Start transactional outbox relay and periodic due-date reminder scheduler
+  container.infrastructure.outboxRelay.start();
   container.infrastructure.dueReminderScheduler.start();
 
   const app = createApp(container);
@@ -35,6 +42,7 @@ async function bootstrap(): Promise<void> {
   const shutdown = async (signal: string) => {
     logger.info(`Received ${signal}, shutting down gracefully...`);
     container.infrastructure.dueReminderScheduler.stop();
+    container.infrastructure.outboxRelay.stop();
     await container.infrastructure.notificationConsumer.stop();
 
     server.close(async () => {

@@ -1,5 +1,4 @@
 import { Channel, ConsumeMessage } from 'amqplib';
-import { UniqueConstraintError } from 'sequelize';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { rabbitMQ } from '../../config/rabbitmq';
@@ -11,20 +10,149 @@ import {
 } from '../database/models';
 import { DomainEvent } from './events';
 import { EmailSender } from './email.service';
+import { escapeHtml, stripHeaderNewlines } from './sanitize';
 import { RABBITMQ_TOPOLOGY } from './topology';
+
+export interface NotificationSideEffect {
+  userId: string;
+  taskId: string;
+  type: NotificationTypeValue;
+  title: string;
+  message: string;
+  email?: { to: string; subject: string; text: string; html: string };
+}
+
+export interface EventPersistence {
+  recordEventAndNotification(
+    event: DomainEvent,
+    sideEffect: NotificationSideEffect | null
+  ): Promise<
+    | { status: 'duplicate' }
+    | { status: 'processed'; notificationId: string | null; shouldSendEmail: boolean }
+  >;
+  markEmailSent(notificationId: string): Promise<void>;
+}
+
+class SequelizeEventPersistence implements EventPersistence {
+  public async recordEventAndNotification(
+    event: DomainEvent,
+    sideEffect: NotificationSideEffect | null
+  ): Promise<
+    | { status: 'duplicate' }
+    | { status: 'processed'; notificationId: string | null; shouldSendEmail: boolean }
+  > {
+    return sequelizeTransactionManager.runInTransaction(async (transaction) => {
+      const [, created] = await ProcessedEventModel.findOrCreate({
+        where: { eventId: event.eventId },
+        defaults: {
+          eventId: event.eventId,
+          eventType: event.eventType,
+          consumerName: RABBITMQ_TOPOLOGY.CONSUMER_NAME,
+          processedAt: new Date(),
+        },
+        transaction,
+      });
+
+      if (!created) {
+        // Event was already recorded; retry email ONLY if notification exists and email wasn't sent yet.
+        if (!sideEffect?.email) {
+          return { status: 'duplicate' as const };
+        }
+        const existingNotification = await NotificationModel.findOne({
+          where: { eventId: event.eventId },
+          attributes: ['id', 'emailSentAt'],
+          transaction,
+        });
+        if (!existingNotification || existingNotification.emailSentAt !== null) {
+          return { status: 'duplicate' as const };
+        }
+        return {
+          status: 'processed' as const,
+          notificationId: existingNotification.id,
+          shouldSendEmail: true,
+        };
+      }
+
+      if (!sideEffect) {
+        return {
+          status: 'processed' as const,
+          notificationId: null,
+          shouldSendEmail: false,
+        };
+      }
+
+      const notification = await NotificationModel.create(
+        {
+          userId: sideEffect.userId,
+          taskId: sideEffect.taskId,
+          type: sideEffect.type,
+          title: sideEffect.title,
+          message: sideEffect.message,
+          isRead: false,
+          eventId: event.eventId,
+          emailSentAt: null,
+        },
+        { transaction }
+      );
+
+      return {
+        status: 'processed' as const,
+        notificationId: notification.id,
+        shouldSendEmail: Boolean(sideEffect.email),
+      };
+    });
+  }
+
+  public async markEmailSent(notificationId: string): Promise<void> {
+    await NotificationModel.update(
+      { emailSentAt: new Date() },
+      { where: { id: notificationId } }
+    );
+  }
+}
 
 export class NotificationEventConsumer {
   private consumerTag: string | null = null;
+  private unregisterReconnect: (() => void) | null = null;
+  private started = false;
+  private readonly persistence: EventPersistence;
 
-  constructor(private readonly emailService: EmailSender) {}
+  constructor(
+    private readonly emailService: EmailSender,
+    persistence?: EventPersistence
+  ) {
+    this.persistence = persistence ?? new SequelizeEventPersistence();
+  }
+
+  public isActive(): boolean {
+    return this.consumerTag !== null;
+  }
 
   public async start(): Promise<void> {
+    this.started = true;
+    if (!this.unregisterReconnect) {
+      this.unregisterReconnect = rabbitMQ.registerReconnectHandler(async () => {
+        if (!this.started) return;
+        this.consumerTag = null;
+        await this.subscribe();
+        logger.info('RabbitMQ notification consumer re-subscribed after reconnect');
+      });
+    }
+
+    await this.subscribe();
+  }
+
+  private async subscribe(): Promise<void> {
     const channel = await rabbitMQ.getConsumeChannel();
 
     const { consumerTag } = await channel.consume(
       RABBITMQ_TOPOLOGY.MAIN_QUEUE,
       (msg) => {
-        if (!msg) return;
+        if (!msg) {
+          this.consumerTag = null;
+          logger.warn('RabbitMQ notification consumer cancelled by broker');
+          return;
+        }
         void this.handleMessage(channel, msg);
       },
       { noAck: false }
@@ -39,6 +167,12 @@ export class NotificationEventConsumer {
   }
 
   public async stop(): Promise<void> {
+    this.started = false;
+    if (this.unregisterReconnect) {
+      this.unregisterReconnect();
+      this.unregisterReconnect = null;
+    }
+
     if (!this.consumerTag) return;
     try {
       const channel = await rabbitMQ.getConsumeChannel();
@@ -46,12 +180,13 @@ export class NotificationEventConsumer {
       this.consumerTag = null;
       logger.info('RabbitMQ notification consumer stopped');
     } catch {
+      this.consumerTag = null;
       // Connection may already be closed during graceful shutdown
     }
   }
 
   /**
-   * Public so unit tests can verify idempotency, retry headers, and DLQ routing directly.
+   * Public so unit tests can verify idempotency, email retries, retry headers, and DLQ routing directly.
    */
   public async handleMessage(channel: Channel, msg: ConsumeMessage): Promise<void> {
     const retryCount = Number(msg.properties.headers?.['x-retry-count'] ?? 0);
@@ -92,78 +227,31 @@ export class NotificationEventConsumer {
   }
 
   private async processEventIdempotently(event: DomainEvent): Promise<'processed' | 'duplicate'> {
-    // Fast idempotency check + atomic insert inside transaction
-    const emailToSend = await sequelizeTransactionManager.runInTransaction(async (transaction) => {
-      const existing = await ProcessedEventModel.findByPk(event.eventId, {
-        attributes: ['eventId'],
-        transaction,
-      });
+    const sideEffect = this.mapEventToNotification(event);
+    const result = await this.persistence.recordEventAndNotification(event, sideEffect);
 
-      if (existing) {
-        return null;
-      }
-
-      try {
-        await ProcessedEventModel.create(
-          {
-            eventId: event.eventId,
-            eventType: event.eventType,
-            consumerName: RABBITMQ_TOPOLOGY.CONSUMER_NAME,
-            processedAt: new Date(),
-          },
-          { transaction }
-        );
-      } catch (err) {
-        if (err instanceof UniqueConstraintError) {
-          return null;
-        }
-        throw err;
-      }
-
-      const sideEffect = this.mapEventToNotification(event);
-      if (!sideEffect) {
-        return 'SKIP_EMAIL' as const;
-      }
-
-      await NotificationModel.create(
-        {
-          userId: sideEffect.userId,
-          taskId: sideEffect.taskId,
-          type: sideEffect.type,
-          title: sideEffect.title,
-          message: sideEffect.message,
-          isRead: false,
-          eventId: event.eventId,
-        },
-        { transaction }
-      );
-
-      return sideEffect.email ?? ('SKIP_EMAIL' as const);
-    });
-
-    if (emailToSend === null) {
+    if (result.status === 'duplicate') {
       return 'duplicate';
     }
 
-    if (emailToSend !== 'SKIP_EMAIL') {
-      await this.emailService.send(emailToSend);
+    if (result.shouldSendEmail && sideEffect?.email) {
+      await this.emailService.send(sideEffect.email);
+      if (result.notificationId) {
+        await this.persistence.markEmailSent(result.notificationId);
+      }
     }
 
     return 'processed';
   }
 
-  private mapEventToNotification(event: DomainEvent): {
-    userId: string;
-    taskId: string;
-    type: NotificationTypeValue;
-    title: string;
-    message: string;
-    email?: { to: string; subject: string; text: string; html: string };
-  } | null {
+  private mapEventToNotification(event: DomainEvent): NotificationSideEffect | null {
     switch (event.eventType) {
       case 'task.assigned': {
         const p = event.payload;
         const message = `${p.assignedByName} assigned you "${p.title}" in project "${p.projectName}".`;
+        const safeAssigneeName = escapeHtml(p.assigneeName);
+        const safeMessage = escapeHtml(message);
+        const safeDueDate = p.dueDate ? escapeHtml(p.dueDate) : null;
         return {
           userId: p.assigneeId,
           taskId: p.taskId,
@@ -173,10 +261,10 @@ export class NotificationEventConsumer {
           email: p.emailNotificationsEnabled
             ? {
                 to: p.assigneeEmail,
-                subject: `[TaskFlow] Task assigned: ${p.title}`,
+                subject: stripHeaderNewlines(`[TaskFlow] Task assigned: ${p.title}`),
                 text: `Hi ${p.assigneeName},\n\n${message}${p.dueDate ? `\nDue date: ${p.dueDate}` : ''}\n\n— TaskFlow`,
-                html: `<p>Hi <strong>${p.assigneeName}</strong>,</p><p>${message}</p>${
-                  p.dueDate ? `<p><strong>Due date:</strong> ${p.dueDate}</p>` : ''
+                html: `<p>Hi <strong>${safeAssigneeName}</strong>,</p><p>${safeMessage}</p>${
+                  safeDueDate ? `<p><strong>Due date:</strong> ${safeDueDate}</p>` : ''
                 }<p>— TaskFlow</p>`,
               }
             : undefined,
@@ -188,9 +276,10 @@ export class NotificationEventConsumer {
         const p = event.payload;
         const isOverdue = p.isOverdue || event.eventType === 'task.overdue';
         const title = isOverdue ? 'Task overdue reminder' : 'Task due soon reminder';
+        const dueDateText = new Date(p.dueDate).toDateString();
         const message = isOverdue
-          ? `Task "${p.title}" in "${p.projectName}" was due on ${new Date(p.dueDate).toDateString()} and is still ${p.status}.`
-          : `Task "${p.title}" in "${p.projectName}" is due on ${new Date(p.dueDate).toDateString()}.`;
+          ? `Task "${p.title}" in "${p.projectName}" was due on ${dueDateText} and is still ${p.status}.`
+          : `Task "${p.title}" in "${p.projectName}" is due on ${dueDateText}.`;
         return {
           userId: p.assigneeId,
           taskId: p.taskId,
@@ -200,9 +289,11 @@ export class NotificationEventConsumer {
           email: p.emailNotificationsEnabled
             ? {
                 to: p.assigneeEmail,
-                subject: `[TaskFlow] ${title}: ${p.title}`,
+                subject: stripHeaderNewlines(`[TaskFlow] ${title}: ${p.title}`),
                 text: `Hi ${p.assigneeName},\n\n${message}\nPriority: ${p.priority}\n\n— TaskFlow`,
-                html: `<p>Hi <strong>${p.assigneeName}</strong>,</p><p>${message}</p><p><strong>Priority:</strong> ${p.priority}</p><p>— TaskFlow</p>`,
+                html: `<p>Hi <strong>${escapeHtml(p.assigneeName)}</strong>,</p><p>${escapeHtml(
+                  message
+                )}</p><p><strong>Priority:</strong> ${escapeHtml(p.priority)}</p><p>— TaskFlow</p>`,
               }
             : undefined,
         };
@@ -214,6 +305,7 @@ export class NotificationEventConsumer {
           return null;
         }
         const message = `${p.changedByName} moved "${p.title}" from ${p.previousStatus} to ${p.newStatus}.`;
+        const assigneeName = p.assigneeName ?? 'there';
         return {
           userId: p.assigneeId,
           taskId: p.taskId,
@@ -224,9 +316,11 @@ export class NotificationEventConsumer {
             p.emailNotificationsEnabled && p.assigneeEmail
               ? {
                   to: p.assigneeEmail,
-                  subject: `[TaskFlow] Status updated: ${p.title}`,
-                  text: `Hi ${p.assigneeName ?? 'there'},\n\n${message}\n\n— TaskFlow`,
-                  html: `<p>Hi <strong>${p.assigneeName ?? 'there'}</strong>,</p><p>${message}</p><p>— TaskFlow</p>`,
+                  subject: stripHeaderNewlines(`[TaskFlow] Status updated: ${p.title}`),
+                  text: `Hi ${assigneeName},\n\n${message}\n\n— TaskFlow`,
+                  html: `<p>Hi <strong>${escapeHtml(assigneeName)}</strong>,</p><p>${escapeHtml(
+                    message
+                  )}</p><p>— TaskFlow</p>`,
                 }
               : undefined,
         };

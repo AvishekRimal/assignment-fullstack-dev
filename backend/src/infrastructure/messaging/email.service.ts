@@ -1,6 +1,7 @@
 import nodemailer, { Transporter } from 'nodemailer';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
+import { escapeHtml, stripHeaderNewlines } from './sanitize';
 
 export interface EmailMessage {
   to: string;
@@ -38,11 +39,13 @@ export class NodemailerEmailService implements EmailSender {
   }
 
   public async send(message: EmailMessage): Promise<void> {
+    const safeSubject = stripHeaderNewlines(message.subject);
+
     if (!this.transporter) {
       logger.info('[EMAIL DISPATCH - DEV MODE]', {
         from: env.SMTP_FROM,
         to: message.to,
-        subject: message.subject,
+        subject: safeSubject,
         text: message.text,
       });
       return;
@@ -51,14 +54,14 @@ export class NodemailerEmailService implements EmailSender {
     await this.transporter.sendMail({
       from: env.SMTP_FROM,
       to: message.to,
-      subject: message.subject,
+      subject: safeSubject,
       text: message.text,
-      html: message.html ?? `<p>${message.text}</p>`,
+      html: message.html ?? `<p>${escapeHtml(message.text)}</p>`,
     });
 
     logger.info('Email sent successfully', {
       to: message.to,
-      subject: message.subject,
+      subject: safeSubject,
     });
   }
 }

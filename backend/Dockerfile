@@ -15,11 +15,12 @@ ENV NODE_ENV=production
 COPY package*.json ./
 RUN npm ci --omit=dev && npm install --no-save sequelize-cli
 
-COPY .sequelizerc ./
-COPY --from=builder /app/dist ./dist
-COPY src/infrastructure/database/config.cjs ./src/infrastructure/database/config.cjs
-COPY src/infrastructure/database/migrations ./src/infrastructure/database/migrations
-COPY src/infrastructure/database/seeders ./src/infrastructure/database/seeders
+COPY --chown=node:node .sequelizerc ./
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node src/infrastructure/database/config.cjs ./src/infrastructure/database/config.cjs
+COPY --chown=node:node src/infrastructure/database/migrations ./src/infrastructure/database/migrations
+COPY --chown=node:node src/infrastructure/database/seeders ./src/infrastructure/database/seeders
 
+USER node
 EXPOSE 5000
 CMD ["node", "dist/server.js"]

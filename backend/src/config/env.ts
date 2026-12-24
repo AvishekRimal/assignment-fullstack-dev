@@ -30,6 +30,14 @@ const envSchema = z.object({
   DUE_REMINDER_INTERVAL_MS: z.coerce.number().int().min(10000).default(300000),
   DUE_REMINDER_WINDOW_HOURS: z.coerce.number().int().min(1).default(24),
 
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(500).default(2000),
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(50).default(10),
+
+  SEED_DEMO_DATA: z
+    .string()
+    .transform((v) => v === 'true')
+    .default('false'),
+
   SMTP_HOST: z.string().optional().default(''),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_SECURE: z
@@ -50,8 +58,24 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
-if (env.NODE_ENV === 'production' && env.JWT_SECRET.startsWith('dev-only-')) {
-  throw new Error('JWT_SECRET must be explicitly configured in production');
+const INSECURE_PLACEHOLDER_SECRETS = new Set([
+  'replace-with-a-strong-random-secret-at-least-32-chars',
+  'change-me',
+  'secret',
+  'jwt-secret',
+]);
+
+if (env.NODE_ENV === 'production') {
+  const secret = env.JWT_SECRET.trim();
+  if (
+    secret.length < 32 ||
+    secret.startsWith('dev-only-') ||
+    INSECURE_PLACEHOLDER_SECRETS.has(secret.toLowerCase())
+  ) {
+    throw new Error(
+      'JWT_SECRET must be explicitly set to a strong non-placeholder secret of at least 32 characters in production'
+    );
+  }
 }
 
 export const isProd = env.NODE_ENV === 'production';

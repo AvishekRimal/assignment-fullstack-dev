@@ -98,16 +98,20 @@ See [`.env.example`](.env.example), [`backend/.env.example`](backend/.env.exampl
 | `LOG_LEVEL` | Winston log level | `debug` |
 | `DATABASE_URL` | Full PostgreSQL connection string (overrides individual `POSTGRES_*` vars) | `postgres://taskflow_user:taskflow_password@localhost:5432/taskflow` |
 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | PostgreSQL connection parameters | see `.env.example` |
-| `JWT_SECRET` | Secret for signing JWTs (must be changed in production) | required in prod |
+| `POSTGRES_SSL` | Enable SSL in Sequelize CLI production config (`true`/`false`) | `false` |
+| `JWT_SECRET` | Secret for signing JWTs (must be >= 32 chars and non-placeholder in production) | required in prod |
 | `JWT_EXPIRES_IN` | JWT TTL | `1d` |
+| `SEED_DEMO_DATA` | When `true`, Docker Compose runs `db:seed:all` on boot (keep `false` in production) | `false` |
 | `RABBITMQ_URL` | AMQP connection URL | `amqp://taskflow_mq:taskflow_mq_password@localhost:5672` |
 | `RABBITMQ_MAX_RETRIES` | Max retry attempts before routing to DLQ | `3` |
 | `RABBITMQ_RETRY_DELAY_MS` | Retry queue TTL delay in ms | `5000` |
 | `RABBITMQ_RUN_CONSUMER_IN_PROCESS` | Run consumer inside API process (`true`/`false`) | `true` |
+| `OUTBOX_POLL_INTERVAL_MS` | Transactional outbox relay polling interval in ms | `2000` |
+| `OUTBOX_MAX_ATTEMPTS` | Max publish attempts before marking an outbox event `FAILED` | `10` |
 | `DUE_REMINDER_INTERVAL_MS` | Interval for scanning due/overdue tasks | `300000` (5 min) |
 | `DUE_REMINDER_WINDOW_HOURS` | Lookahead window for `due_soon` alerts | `24` |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Optional SMTP credentials. If `SMTP_HOST` is blank, emails are logged cleanly in dev mode. | blank |
-| `NEXT_PUBLIC_API_BASE_URL` | Frontend public API base URL (browser requests) | `http://localhost:5000/api/v1` |
+| `NEXT_PUBLIC_API_BASE_URL` | Frontend public API base URL (uses Next.js `/api/v1` rewrite by default) | `/api/v1` |
 | `BACKEND_INTERNAL_URL` | Internal backend URL for Next.js server rewrites | `http://localhost:5000` |
 
 ---
@@ -124,8 +128,9 @@ PostgreSQL schema managed through Sequelize CLI migrations in `backend/src/infra
 | `project_members` | Many-to-many join table linking `projects` and `users` with `project_role` (`OWNER` \| `MEMBER`). |
 | `tasks` | Tasks scoped to a project with `status`, `priority`, `assignee_id`, `created_by`, and `due_date`. |
 | `task_activities` | Append-only audit log recording `action`, `previous_value` (JSONB), `new_value` (JSONB), and actor. |
-| `notifications` | In-app notifications generated asynchronously by the RabbitMQ worker. |
+| `notifications` | In-app notifications generated asynchronously by the RabbitMQ worker (`email_sent_at` tracks email retry completion). |
 | `processed_events` | Tracks processed `event_id` values (PK) to enforce consumer idempotency. |
+| `outbox_events` | Transactional outbox storing pending domain events atomically with task writes before relay publishing to RabbitMQ. |
 
 ### Entity Relationships
 - **One-to-One:** `users` `1 ──── 1` `user_profiles` (`user_id` unique FK, `ON DELETE CASCADE`).
@@ -155,8 +160,8 @@ backend/src/
 │   ├── project/                # ProjectEntity (ownership rules), IProjectRepository, ProjectService
 │   ├── task/                   # TaskEntity, ITaskRepository, TaskService (diffing + post-commit events)
 │   ├── activity/               # TaskActivityDTO, IActivityRepository (audit history)
-│   ├── notification/           # NotificationDTO, INotificationRepository, NotificationService
-│   └── dashboard/              # Aggregated workspace stats controller
+│   ├── notification/           # NotificationDTO, INotificationRepository, Service, Controller, routes
+│   └── dashboard/              # DashboardService, DashboardController, routes
 ├── infrastructure/
 │   ├── database/
 │   │   ├── config.cjs          # Sequelize CLI configuration (dev/test/prod)
@@ -166,16 +171,18 @@ backend/src/
 │   ├── messaging/
 │   │   ├── events.ts           # Typed domain event contracts & EventPublisher interface
 │   │   ├── topology.ts         # Exchanges, queues, retry queue (TTL+DLX), DLQ
+│   │   ├── outbox.ts           # Transactional outbox store & FOR UPDATE SKIP LOCKED relay
 │   │   ├── producer.ts         # Confirm-channel persistent publisher
-│   │   ├── consumer.ts         # Manual ACK, retry routing, DLQ, idempotency
+│   │   ├── consumer.ts         # Manual ACK, retry routing, DLQ, idempotency + email retry tracking
+│   │   ├── sanitize.ts         # HTML escaping & email header newline stripping
 │   │   ├── email.service.ts    # Nodemailer adapter with dev-mode logging fallback
 │   │   └── scheduler.ts        # Due-date / overdue reminder scanner
-│   └── worker.ts               # Standalone consumer worker entry point
+│   └── worker.ts               # Standalone consumer + outbox relay + scheduler worker entry point
 ├── shared/
 │   ├── errors/                 # Typed AppError hierarchy
 │   ├── middleware/             # authenticate, authorizeRoles, Zod validate, errorHandler, requestLogger
 │   ├── types/                  # ApiResponse, PaginationMeta, Express Request augmentation
-│   └── utils/                  # bcryptjs password hashing, JWT helpers, pagination/response helpers
+│   └── utils/                  # bcryptjs password hashing, JWT helpers, pagination, LIKE escaping
 ├── container.ts                # Composition root wiring repositories -> services -> controllers
 ├── app.ts                      # Express app factory
 └── server.ts                   # HTTP server bootstrap & graceful shutdown
@@ -204,6 +211,7 @@ backend/src/
 - `task_activities`: composite `(task_id, created_at)` for fast chronological timeline fetching, plus `performed_by` and `action`.
 - `notifications`: composite `(user_id, is_read, created_at)` for fast unread counts and inbox pagination, plus `event_id`.
 - `processed_events`: primary key on `event_id` for O(log n) idempotency lookups + `processed_at`.
+- `outbox_events`: unique index on `event_id` and composite `(status, next_attempt_at, created_at)` for fast `FOR UPDATE SKIP LOCKED` relay polling.
 
 ### 2. Query Optimization Practices
 - **Explicit `attributes` projection** on every query so unused/sensitive columns (such as `password_hash`) are never fetched over the wire.
@@ -228,43 +236,49 @@ This eliminates both N+1 queries and Cartesian explosion while keeping payload s
 
 ### Topology
 ```
-[TaskService / DueReminderScheduler]
-        │  (published ONLY AFTER DB commit; persistent: true; publisher confirm)
-        ▼
-┌────────────────────────────┐
-│ Exchange: taskflow.events  │ (durable topic exchange)
-│   routing keys: task.*     │
-└────────────┬───────────────┘
-             ▼
-┌────────────────────────────────────┐
-│ Queue: taskflow.notifications      │ (durable, prefetch: 10, manual ACK)
-└────────────┬───────────────────────┘
-             │
-       ┌─────┴──────────────────────────┐
-       │                                │
-   [Success]                        [Failure]
-       │                                │
-  Idempotency check              x-retry-count < MAX_RETRIES?
-  (processed_events PK)          ├── YES ──▶ taskflow.events.dlx (task.retry)
-  + Insert notification          │              ▼
-  + Send email (optional)        │           taskflow.notifications.retry
-  + channel.ack(msg)             │           (TTL = RABBITMQ_RETRY_DELAY_MS)
-                                 │              └── expires back to main queue
-                                 │
-                                 └── NO  ──▶ taskflow.events.dlx (task.dead_letter)
-                                                ▼
-                                             taskflow.notifications.dlq
-                                             (retained for inspection/replay)
+[TaskService] ──(same DB tx)──▶ [outbox_events (PENDING)]
+                                       │
+                                       ▼ (OutboxRelay: FOR UPDATE SKIP LOCKED + confirm)
+[DueReminderScheduler] ────────▶ [Exchange: taskflow.events] (durable topic, task.*)
+                                       │
+                                       ▼
+                        [Queue: taskflow.notifications] (durable, prefetch: 10, manual ACK)
+                                       │
+                         ┌─────────────┴──────────────────────┐
+                         │                                    │
+                     [Success]                            [Failure]
+                         │                                    │
+               processed_events PK check          x-retry-count < MAX_RETRIES?
+               + insert notification              ├── YES ──▶ taskflow.events.dlx (task.retry)
+               + send email (if email_sent_at     │              ▼
+                 is NULL) & set email_sent_at     │           taskflow.notifications.retry
+               + channel.ack(msg)                 │           (TTL = RABBITMQ_RETRY_DELAY_MS)
+                                                  │              └── expires back to main queue
+                                                  │
+                                                  └── NO  ──▶ taskflow.events.dlx (task.dead_letter)
+                                                                 ▼
+                                                              taskflow.notifications.dlq
+                                                              (retained for inspection/replay)
 ```
 
 ### Reliability Guarantees
 - **Separate producer & consumer:** `producer.ts` publishes typed domain events; `consumer.ts` processes them independently of HTTP requests (either in-process in dev or via the dedicated `worker` service in production/Docker).
-- **Post-commit publishing:** API endpoints return HTTP responses immediately without waiting for email delivery or notification creation.
+- **Post-commit publishing via transactional outbox:** Task domain events are written to `outbox_events` in the same PostgreSQL transaction as the task and activity history. The `OutboxRelay` publishes pending rows with publisher confirms (and a non-blocking flush fires immediately after commit for low latency), so API endpoints respond immediately and events are not lost if RabbitMQ is down or the process restarts.
 - **Persistent messages & publisher confirms:** Exchanges and queues are `durable: true`, messages use `persistent: true`, and publishes use a RabbitMQ `ConfirmChannel`.
-- **Manual acknowledgment (ACK):** Messages are acknowledged only after the DB transaction and email dispatch complete (or after safe forwarding to retry/DLQ).
+- **Automatic reconnect & re-subscribe:** On unexpected broker disconnects, `rabbitmq.ts` reconnects with exponential backoff and invokes registered reconnect handlers so consumers automatically re-subscribe without manual restarts.
+- **Manual acknowledgment (ACK) & safe email retries:** Messages are acknowledged only after DB writes and email dispatch succeed (or after safe forwarding to retry/DLQ). `notifications.email_sent_at` is set only after SMTP succeeds, so a transient SMTP failure retries email delivery without creating duplicate in-app notifications.
 - **Idempotency:** Every event carries an `eventId`. Before creating a notification or sending email, the consumer checks/inserts `eventId` into `processed_events` (PK unique constraint) inside a PostgreSQL transaction. Duplicate deliveries are safely skipped and ACKed.
   - Due-date reminders use deterministic daily keys (`due-reminder:<taskId>:<eventType>:<YYYY-MM-DD>`), ensuring at most one reminder per task per day even if the scheduler runs repeatedly.
-- **Graceful broker outages:** If RabbitMQ is temporarily unreachable, the API logs the error and continues serving HTTP requests without crashing.
+- **Email HTML escaping:** All user-supplied fields interpolated into HTML emails are escaped, and CR/LF characters are stripped from email subject lines.
+
+### Replaying Failed Messages / Outbox Events
+- **DLQ (`taskflow.notifications.dlq`):** Inspect failed messages in the RabbitMQ Management UI (`http://localhost:15672` → Queues → `taskflow.notifications.dlq` → *Get messages*). After fixing the root cause, use the **Shovel** plugin or republish to `taskflow.events` with the original routing key and `x-retry-count: 0`.
+- **Failed outbox rows (`outbox_events`):** After restoring broker connectivity, requeue rows with:
+  ```sql
+  UPDATE outbox_events
+  SET status = 'PENDING', attempts = 0, next_attempt_at = NOW(), last_error = NULL
+  WHERE status = 'FAILED';
+  ```
 
 ---
 
@@ -281,11 +295,13 @@ npm run dev:frontend
 ### Option 2: Full Stack in Docker (PostgreSQL + RabbitMQ + API + Worker + Frontend)
 ```bash
 cp .env.example .env
+# IMPORTANT: set a strong random JWT_SECRET (32+ chars) in .env — Compose refuses to start without it.
+# Optionally set SEED_DEMO_DATA=true ONLY for local demos (never in production).
 docker compose --profile app up -d --build
 ```
 Services started:
 - **Frontend (Next.js standalone):** `http://localhost:3000`
-- **Backend API:** `http://localhost:5000/api/v1` (automatically runs migrations & seeders on boot)
+- **Backend API:** `http://localhost:5000/api/v1` (runs migrations on boot; runs seeders only when `SEED_DEMO_DATA=true`)
 - **Standalone Worker:** consumes RabbitMQ events independently from the API
 - **Swagger UI:** `http://localhost:5000/api/docs`
 - **RabbitMQ Management:** `http://localhost:15672`
@@ -308,6 +324,8 @@ Covers Authentication, Users, Dashboard, Projects, Project Members, Tasks, Optim
 ---
 
 ## Demo Accounts & Testing
+
+> **Production note:** Demo accounts are strictly for local development and evaluation. Never enable `SEED_DEMO_DATA=true` or run `db:seed` in production.
 
 After running `npm run db:seed`, the following demo accounts are available (password for all: **`Password123!`**):
 

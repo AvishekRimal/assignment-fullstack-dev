@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { TransactionManager } from '../../config/database';
-import { DomainEvent, EventPublisher } from '../../infrastructure/messaging/events';
+import { DomainEvent } from '../../infrastructure/messaging/events';
+import { OutboxStore } from '../../infrastructure/messaging/outbox';
 import { DomainRuleError, NotFoundError } from '../../shared/errors/AppError';
 import { AuthenticatedUser, PaginatedResult } from '../../shared/types/api';
 import { CreateActivityInput, TaskActivityDTO } from '../activity/activity.entity';
@@ -30,7 +31,8 @@ export class TaskService {
     private readonly activityRepository: IActivityRepository,
     private readonly userRepository: IUserRepository,
     private readonly transactionManager: TransactionManager,
-    private readonly eventPublisher: EventPublisher
+    private readonly outboxStore: OutboxStore,
+    private readonly onEventsEnqueued?: () => void
   ) {}
 
   public async createTask(
@@ -38,12 +40,7 @@ export class TaskService {
     input: CreateTaskDTO,
     user: AuthenticatedUser
   ): Promise<TaskDetailsDTO> {
-    await this.projectService.ensureAccess(projectId, user);
-
-    const project = await this.projectRepository.findById(projectId);
-    if (!project) {
-      throw new NotFoundError('Project not found');
-    }
+    const project = await this.projectService.ensureAccess(projectId, user);
 
     const assigneeId = input.assigneeId ?? null;
     let assigneeName: string | null = null;
@@ -110,54 +107,54 @@ export class TaskService {
       }
 
       await this.activityRepository.recordMany(activities, transaction);
+
+      const eventsToEnqueue: DomainEvent[] = [
+        {
+          eventId: crypto.randomUUID(),
+          eventType: 'task.created',
+          occurredAt: new Date().toISOString(),
+          version: 1,
+          payload: {
+            taskId: task.id,
+            projectId: project.id,
+            projectName: project.name,
+            title: task.title,
+            createdBy: user.id,
+            createdByName: user.name,
+            assigneeId,
+            dueDate: task.dueDate ? task.dueDate.toISOString() : null,
+          },
+        },
+      ];
+
+      if (assigneeId && assigneeEmail && assigneeName) {
+        eventsToEnqueue.push({
+          eventId: crypto.randomUUID(),
+          eventType: 'task.assigned',
+          occurredAt: new Date().toISOString(),
+          version: 1,
+          payload: {
+            taskId: task.id,
+            projectId: project.id,
+            projectName: project.name,
+            title: task.title,
+            assigneeId,
+            assigneeEmail,
+            assigneeName,
+            assignedBy: user.id,
+            assignedByName: user.name,
+            dueDate: task.dueDate ? task.dueDate.toISOString() : null,
+            emailNotificationsEnabled: assigneeEmailEnabled,
+          },
+        });
+      }
+
+      await this.outboxStore.enqueueMany(eventsToEnqueue, transaction);
       return task;
     });
 
-    // Step 2: Publish events ONLY AFTER transaction commits
-    const eventsToPublish: DomainEvent[] = [
-      {
-        eventId: crypto.randomUUID(),
-        eventType: 'task.created',
-        occurredAt: new Date().toISOString(),
-        version: 1,
-        payload: {
-          taskId: createdTask.id,
-          projectId: project.id,
-          projectName: project.name,
-          title: createdTask.title,
-          createdBy: user.id,
-          createdByName: user.name,
-          assigneeId,
-          dueDate: createdTask.dueDate ? createdTask.dueDate.toISOString() : null,
-        },
-      },
-    ];
-
-    if (assigneeId && assigneeEmail && assigneeName) {
-      eventsToPublish.push({
-        eventId: crypto.randomUUID(),
-        eventType: 'task.assigned',
-        occurredAt: new Date().toISOString(),
-        version: 1,
-        payload: {
-          taskId: createdTask.id,
-          projectId: project.id,
-          projectName: project.name,
-          title: createdTask.title,
-          assigneeId,
-          assigneeEmail,
-          assigneeName,
-          assignedBy: user.id,
-          assignedByName: user.name,
-          dueDate: createdTask.dueDate ? createdTask.dueDate.toISOString() : null,
-          emailNotificationsEnabled: assigneeEmailEnabled,
-        },
-      });
-    }
-
-    for (const event of eventsToPublish) {
-      void this.eventPublisher.publish(event);
-    }
+    // Trigger non-blocking outbox relay flush after commit for low latency
+    this.onEventsEnqueued?.();
 
     const details = await this.taskRepository.findDetailsOptimized(createdTask.id);
     if (!details) {
@@ -217,18 +214,12 @@ export class TaskService {
     input: UpdateTaskDTO,
     user: AuthenticatedUser
   ): Promise<TaskDetailsDTO> {
-    const existing = await this.taskRepository.findById(taskId);
-    if (!existing) {
+    const initialTask = await this.taskRepository.findById(taskId);
+    if (!initialTask) {
       throw new NotFoundError('Task not found');
     }
 
-    await this.projectService.ensureAccess(existing.projectId, user);
-
-    const project = await this.projectRepository.findById(existing.projectId);
-    if (!project) {
-      throw new NotFoundError('Project not found');
-    }
-
+    const project = await this.projectService.ensureAccess(initialTask.projectId, user);
     const nextDueDate = parseDueDate(input.dueDate);
 
     // Validate assignee membership if assigneeId is changing to a non-null user
@@ -240,7 +231,7 @@ export class TaskService {
     } | null = null;
 
     if (input.assigneeId !== undefined && input.assigneeId !== null) {
-      const isMember = await this.projectRepository.isMember(existing.projectId, input.assigneeId);
+      const isMember = await this.projectRepository.isMember(initialTask.projectId, input.assigneeId);
       if (!isMember) {
         throw new DomainRuleError('Cannot assign task to a user who is not a member of this project');
       }
@@ -256,87 +247,105 @@ export class TaskService {
       };
     }
 
-    const activities: CreateActivityInput[] = [];
-    const eventsToPublish: DomainEvent[] = [];
+    let hasOutboxEvents = false;
 
-    if (input.status !== undefined && input.status !== existing.status) {
-      activities.push({
-        taskId,
-        performedBy: user.id,
-        action: 'STATUS_CHANGED',
-        previousValue: { status: existing.status },
-        newValue: { status: input.status },
-        description: `Status changed from ${existing.status} to ${input.status}`,
-      });
-    }
+    await this.transactionManager.runInTransaction(async (transaction) => {
+      // Re-read with row lock inside the transaction so concurrent edits record accurate diffs
+      const existing = await this.taskRepository.findById(taskId, { transaction, lock: true });
+      if (!existing) {
+        throw new NotFoundError('Task not found');
+      }
 
-    if (input.priority !== undefined && input.priority !== existing.priority) {
-      activities.push({
-        taskId,
-        performedBy: user.id,
-        action: 'PRIORITY_CHANGED',
-        previousValue: { priority: existing.priority },
-        newValue: { priority: input.priority },
-        description: `Priority changed from ${existing.priority} to ${input.priority}`,
-      });
-    }
+      const activities: CreateActivityInput[] = [];
+      const eventsToPublish: DomainEvent[] = [];
 
-    const assigneeChanged =
-      input.assigneeId !== undefined && input.assigneeId !== existing.assigneeId;
-
-    if (assigneeChanged) {
-      if (input.assigneeId === null) {
+      if (input.status !== undefined && input.status !== existing.status) {
         activities.push({
           taskId,
           performedBy: user.id,
-          action: 'UNASSIGNED',
-          previousValue: { assigneeId: existing.assigneeId },
-          newValue: { assigneeId: null },
-          description: 'Task unassigned',
-        });
-      } else if (targetAssignee) {
-        activities.push({
-          taskId,
-          performedBy: user.id,
-          action: 'ASSIGNED',
-          previousValue: { assigneeId: existing.assigneeId },
-          newValue: { assigneeId: targetAssignee.id, assigneeName: targetAssignee.name },
-          description: `Assigned to ${targetAssignee.name}`,
+          action: 'STATUS_CHANGED',
+          previousValue: { status: existing.status },
+          newValue: { status: input.status },
+          description: `Status changed from ${existing.status} to ${input.status}`,
         });
       }
-    }
 
-    const prevDetails: Record<string, unknown> = {};
-    const newDetails: Record<string, unknown> = {};
+      if (input.priority !== undefined && input.priority !== existing.priority) {
+        activities.push({
+          taskId,
+          performedBy: user.id,
+          action: 'PRIORITY_CHANGED',
+          previousValue: { priority: existing.priority },
+          newValue: { priority: input.priority },
+          description: `Priority changed from ${existing.priority} to ${input.priority}`,
+        });
+      }
 
-    if (input.title !== undefined && input.title.trim() !== existing.title) {
-      prevDetails.title = existing.title;
-      newDetails.title = input.title.trim();
-    }
-    if (input.description !== undefined && input.description !== existing.description) {
-      prevDetails.description = existing.description;
-      newDetails.description = input.description;
-    }
-    if (
-      nextDueDate !== undefined &&
-      (nextDueDate?.toISOString() ?? null) !== (existing.dueDate?.toISOString() ?? null)
-    ) {
-      prevDetails.dueDate = existing.dueDate?.toISOString() ?? null;
-      newDetails.dueDate = nextDueDate?.toISOString() ?? null;
-    }
+      const assigneeChanged =
+        input.assigneeId !== undefined && input.assigneeId !== existing.assigneeId;
 
-    if (Object.keys(newDetails).length > 0) {
-      activities.push({
-        taskId,
-        performedBy: user.id,
-        action: 'DETAILS_UPDATED',
-        previousValue: prevDetails,
-        newValue: newDetails,
-        description: `Updated task fields: ${Object.keys(newDetails).join(', ')}`,
-      });
-    }
+      if (assigneeChanged) {
+        if (input.assigneeId === null) {
+          activities.push({
+            taskId,
+            performedBy: user.id,
+            action: 'UNASSIGNED',
+            previousValue: { assigneeId: existing.assigneeId },
+            newValue: { assigneeId: null },
+            description: 'Task unassigned',
+          });
+        } else if (targetAssignee) {
+          activities.push({
+            taskId,
+            performedBy: user.id,
+            action: 'ASSIGNED',
+            previousValue: { assigneeId: existing.assigneeId },
+            newValue: { assigneeId: targetAssignee.id, assigneeName: targetAssignee.name },
+            description: `Assigned to ${targetAssignee.name}`,
+          });
+        }
+      }
 
-    const updatedTask = await this.transactionManager.runInTransaction(async (transaction) => {
+      const prevDetails: Record<string, unknown> = {};
+      const newDetails: Record<string, unknown> = {};
+
+      if (input.title !== undefined && input.title.trim() !== existing.title) {
+        prevDetails.title = existing.title;
+        newDetails.title = input.title.trim();
+      }
+      if (input.description !== undefined && input.description !== existing.description) {
+        prevDetails.description = existing.description;
+        newDetails.description = input.description;
+      }
+      if (
+        nextDueDate !== undefined &&
+        (nextDueDate?.toISOString() ?? null) !== (existing.dueDate?.toISOString() ?? null)
+      ) {
+        prevDetails.dueDate = existing.dueDate?.toISOString() ?? null;
+        newDetails.dueDate = nextDueDate?.toISOString() ?? null;
+      }
+
+      if (Object.keys(newDetails).length > 0) {
+        activities.push({
+          taskId,
+          performedBy: user.id,
+          action: 'DETAILS_UPDATED',
+          previousValue: prevDetails,
+          newValue: newDetails,
+          description: `Updated task fields: ${Object.keys(newDetails).join(', ')}`,
+        });
+      }
+
+      const notifyUser =
+        input.status !== undefined &&
+        input.status !== existing.status &&
+        !assigneeChanged &&
+        (input.assigneeId !== undefined ? input.assigneeId : existing.assigneeId)
+          ? await this.userRepository.findById(
+              (input.assigneeId !== undefined ? input.assigneeId : existing.assigneeId) as string
+            )
+          : null;
+
       const updated = await this.taskRepository.update(
         taskId,
         {
@@ -353,65 +362,65 @@ export class TaskService {
       if (activities.length > 0) {
         await this.activityRepository.recordMany(activities, transaction);
       }
+
+      if (assigneeChanged && targetAssignee) {
+        eventsToPublish.push({
+          eventId: crypto.randomUUID(),
+          eventType: 'task.assigned',
+          occurredAt: new Date().toISOString(),
+          version: 1,
+          payload: {
+            taskId: updated.id,
+            projectId: project.id,
+            projectName: project.name,
+            title: updated.title,
+            assigneeId: targetAssignee.id,
+            assigneeEmail: targetAssignee.email,
+            assigneeName: targetAssignee.name,
+            assignedBy: user.id,
+            assignedByName: user.name,
+            dueDate: updated.dueDate ? updated.dueDate.toISOString() : null,
+            emailNotificationsEnabled: targetAssignee.emailNotificationsEnabled,
+          },
+        });
+      }
+
+      if (input.status !== undefined && input.status !== existing.status) {
+        eventsToPublish.push({
+          eventId: crypto.randomUUID(),
+          eventType: 'task.status_changed',
+          occurredAt: new Date().toISOString(),
+          version: 1,
+          payload: {
+            taskId: updated.id,
+            projectId: project.id,
+            projectName: project.name,
+            title: updated.title,
+            previousStatus: existing.status,
+            newStatus: input.status,
+            changedBy: user.id,
+            changedByName: user.name,
+            assigneeId: notifyUser?.id ?? targetAssignee?.id ?? null,
+            assigneeEmail: notifyUser?.email.value ?? targetAssignee?.email ?? null,
+            assigneeName: notifyUser?.name ?? targetAssignee?.name ?? null,
+            emailNotificationsEnabled:
+              notifyUser?.profile?.emailNotificationsEnabled ??
+              targetAssignee?.emailNotificationsEnabled ??
+              false,
+          },
+        });
+      }
+
+      if (eventsToPublish.length > 0) {
+        hasOutboxEvents = true;
+        await this.outboxStore.enqueueMany(eventsToPublish, transaction);
+      }
       return updated;
     });
 
-    // Publish domain events ONLY AFTER DB commit
-    if (assigneeChanged && targetAssignee) {
-      eventsToPublish.push({
-        eventId: crypto.randomUUID(),
-        eventType: 'task.assigned',
-        occurredAt: new Date().toISOString(),
-        version: 1,
-        payload: {
-          taskId: updatedTask.id,
-          projectId: project.id,
-          projectName: project.name,
-          title: updatedTask.title,
-          assigneeId: targetAssignee.id,
-          assigneeEmail: targetAssignee.email,
-          assigneeName: targetAssignee.name,
-          assignedBy: user.id,
-          assignedByName: user.name,
-          dueDate: updatedTask.dueDate ? updatedTask.dueDate.toISOString() : null,
-          emailNotificationsEnabled: targetAssignee.emailNotificationsEnabled,
-        },
-      });
-    }
-
-    if (input.status !== undefined && input.status !== existing.status) {
-      const notifyUser =
-        updatedTask.assigneeId && !assigneeChanged
-          ? await this.userRepository.findById(updatedTask.assigneeId)
-          : null;
-
-      eventsToPublish.push({
-        eventId: crypto.randomUUID(),
-        eventType: 'task.status_changed',
-        occurredAt: new Date().toISOString(),
-        version: 1,
-        payload: {
-          taskId: updatedTask.id,
-          projectId: project.id,
-          projectName: project.name,
-          title: updatedTask.title,
-          previousStatus: existing.status,
-          newStatus: input.status,
-          changedBy: user.id,
-          changedByName: user.name,
-          assigneeId: notifyUser?.id ?? targetAssignee?.id ?? null,
-          assigneeEmail: notifyUser?.email.value ?? targetAssignee?.email ?? null,
-          assigneeName: notifyUser?.name ?? targetAssignee?.name ?? null,
-          emailNotificationsEnabled:
-            notifyUser?.profile?.emailNotificationsEnabled ??
-            targetAssignee?.emailNotificationsEnabled ??
-            false,
-        },
-      });
-    }
-
-    for (const event of eventsToPublish) {
-      void this.eventPublisher.publish(event);
+    if (hasOutboxEvents) {
+      // Trigger non-blocking outbox relay flush after commit for low latency
+      this.onEventsEnqueued?.();
     }
 
     const details = await this.taskRepository.findDetailsOptimized(taskId);

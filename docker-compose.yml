@@ -53,12 +53,15 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
       LOG_LEVEL: info
       DATABASE_URL: postgres://${POSTGRES_USER:-taskflow_user}:${POSTGRES_PASSWORD:-taskflow_password}@postgres:5432/${POSTGRES_DB:-taskflow}
-      JWT_SECRET: ${JWT_SECRET:-replace-with-a-strong-random-secret-at-least-32-chars}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (at least 32 chars)}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-1d}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-taskflow_mq}:${RABBITMQ_PASSWORD:-taskflow_mq_password}@rabbitmq:5672
       RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-3}
       RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-5000}
       RABBITMQ_RUN_CONSUMER_IN_PROCESS: "false"
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-2000}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-10}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_SECURE: ${SMTP_SECURE:-false}
@@ -67,7 +70,7 @@ services:
       SMTP_FROM: ${SMTP_FROM:-TaskFlow <noreply@taskflow.local>}
     ports:
       - "5000:5000"
-    command: sh -c "npx sequelize-cli db:migrate && npx sequelize-cli db:seed:all && node dist/server.js"
+    command: sh -c "npx sequelize-cli db:migrate && if [ \"$$SEED_DEMO_DATA\" = \"true\" ]; then npx sequelize-cli db:seed:all; fi && node dist/server.js"
 
   worker:
     profiles: ["app"]
@@ -87,10 +90,12 @@ services:
       NODE_ENV: production
       LOG_LEVEL: info
       DATABASE_URL: postgres://${POSTGRES_USER:-taskflow_user}:${POSTGRES_PASSWORD:-taskflow_password}@postgres:5432/${POSTGRES_DB:-taskflow}
-      JWT_SECRET: ${JWT_SECRET:-replace-with-a-strong-random-secret-at-least-32-chars}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a strong random secret (at least 32 chars)}
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-taskflow_mq}:${RABBITMQ_PASSWORD:-taskflow_mq_password}@rabbitmq:5672
       RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-3}
       RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-5000}
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-2000}
+      OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-10}
       DUE_REMINDER_INTERVAL_MS: ${DUE_REMINDER_INTERVAL_MS:-300000}
       DUE_REMINDER_WINDOW_HOURS: ${DUE_REMINDER_WINDOW_HOURS:-24}
       SMTP_HOST: ${SMTP_HOST:-}

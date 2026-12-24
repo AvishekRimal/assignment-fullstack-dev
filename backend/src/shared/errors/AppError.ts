@@ -5,6 +5,7 @@ export type ErrorCode =
   | 'NOT_FOUND'
   | 'CONFLICT'
   | 'DOMAIN_RULE_VIOLATION'
+  | 'TOO_MANY_REQUESTS'
   | 'INTERNAL_ERROR';
 
 export interface ErrorDetail {

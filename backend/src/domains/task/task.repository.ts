@@ -8,6 +8,7 @@ import {
   UserModel,
 } from '../../infrastructure/database/models';
 import { PaginatedResult } from '../../shared/types/api';
+import { escapeLikePattern } from '../../shared/utils/sql';
 import { TaskDetailsDTO, TaskDTO, TaskEntity, TaskStatsDTO } from './task.entity';
 
 export interface ListTasksOptions {
@@ -43,13 +44,23 @@ export interface UpdateTaskData {
   dueDate?: Date | null;
 }
 
+export interface FindTaskOptions {
+  transaction?: Transaction;
+  lock?: boolean;
+}
+
 export interface ITaskRepository {
-  findById(id: string): Promise<TaskEntity | null>;
+  findById(id: string, options?: FindTaskOptions): Promise<TaskEntity | null>;
   findDetailsOptimized(id: string): Promise<TaskDetailsDTO | null>;
   listTasks(options: ListTasksOptions): Promise<PaginatedResult<TaskDTO>>;
   create(data: CreateTaskData, transaction?: Transaction): Promise<TaskEntity>;
   update(id: string, data: UpdateTaskData, transaction?: Transaction): Promise<TaskEntity>;
   delete(id: string, transaction?: Transaction): Promise<void>;
+  unassignByProjectAndUser(
+    projectId: string,
+    userId: string,
+    transaction: Transaction
+  ): Promise<Array<{ id: string; title: string }>>;
   getStats(allowedProjectIds: string[] | null): Promise<TaskStatsDTO>;
   getRecentlyUpdated(allowedProjectIds: string[] | null, limit?: number): Promise<TaskDTO[]>;
 }
@@ -102,7 +113,7 @@ function mapTaskDTO(model: TaskModel): TaskDTO {
 }
 
 export class SequelizeTaskRepository implements ITaskRepository {
-  public async findById(id: string): Promise<TaskEntity | null> {
+  public async findById(id: string, options?: FindTaskOptions): Promise<TaskEntity | null> {
     const model = await TaskModel.findByPk(id, {
       attributes: [
         'id',
@@ -117,6 +128,11 @@ export class SequelizeTaskRepository implements ITaskRepository {
         'createdAt',
         'updatedAt',
       ],
+      transaction: options?.transaction,
+      lock:
+        options?.lock && options.transaction
+          ? options.transaction.LOCK.UPDATE
+          : undefined,
     });
     if (!model) return null;
     return new TaskEntity(
@@ -261,7 +277,7 @@ export class SequelizeTaskRepository implements ITaskRepository {
       Object.assign(where, { assigneeId: options.assigneeId });
     }
     if (options.search) {
-      const pattern = `%${options.search.trim()}%`;
+      const pattern = `%${escapeLikePattern(options.search.trim())}%`;
       Object.assign(where, {
         [Op.or]: [
           { title: { [Op.iLike]: pattern } },
@@ -387,6 +403,31 @@ export class SequelizeTaskRepository implements ITaskRepository {
 
   public async delete(id: string, transaction?: Transaction): Promise<void> {
     await TaskModel.destroy({ where: { id }, transaction });
+  }
+
+  public async unassignByProjectAndUser(
+    projectId: string,
+    userId: string,
+    transaction: Transaction
+  ): Promise<Array<{ id: string; title: string }>> {
+    const tasks = await TaskModel.findAll({
+      where: { projectId, assigneeId: userId },
+      attributes: ['id', 'title'],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    if (tasks.length === 0) return [];
+
+    await TaskModel.update(
+      { assigneeId: null },
+      {
+        where: { id: { [Op.in]: tasks.map((t) => t.id) } },
+        transaction,
+      }
+    );
+
+    return tasks.map((t) => ({ id: t.id, title: t.title }));
   }
 
   public async getStats(allowedProjectIds: string[] | null): Promise<TaskStatsDTO> {

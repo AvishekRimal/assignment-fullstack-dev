@@ -8,11 +8,16 @@ import { useAuth } from '@/context/AuthContext';
 import { getApiErrorMessage } from '@/api/client';
 import { PasswordInput, Spinner } from '@/components/ui/Primitives';
 
+function getSafeRedirectPath(raw: string | null): string {
+  if (!raw) return '/';
+  return /^\/(?!\/)/.test(raw) && !raw.includes('\\') ? raw : '/';
+}
+
 function LoginForm() {
   const { login } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get('next') || '/';
+  const nextPath = getSafeRedirectPath(searchParams.get('next'));
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -30,7 +35,7 @@ function LoginForm() {
     setSubmitting(true);
     try {
       await login(email.trim(), password);
-      router.replace(nextPath.startsWith('/') ? nextPath : '/');
+      router.replace(nextPath);
     } catch (err) {
       setError(getApiErrorMessage(err));
     } finally {
@@ -103,7 +108,9 @@ function LoginForm() {
           </p>
 
           <div className="mt-6 pt-5 border-t border-slate-100 text-xs text-slate-500 space-y-1">
-            <p className="font-medium text-slate-700">Seeded demo accounts (password: Password123!):</p>
+            <p className="font-medium text-slate-700">
+              Demo accounts (only when seeded with <code>SEED_DEMO_DATA=true</code>; password: Password123!):
+            </p>
             <p>
               Admin: <code className="text-slate-700">admin@taskflow.local</code>
             </p>

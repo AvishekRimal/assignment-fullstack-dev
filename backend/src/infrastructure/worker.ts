@@ -5,6 +5,7 @@ import { NodemailerEmailService } from './messaging/email.service';
 import { NotificationEventConsumer } from './messaging/consumer';
 import { RabbitMQEventProducer } from './messaging/producer';
 import { DueDateReminderScheduler } from './messaging/scheduler';
+import { OutboxRelay } from './messaging/outbox';
 import './database/models';
 
 /**
@@ -14,13 +15,28 @@ import './database/models';
  */
 async function startWorker(): Promise<void> {
   await connectDatabase();
-  await rabbitMQ.connect();
 
+  const eventPublisher = new RabbitMQEventProducer();
   const emailService = new NodemailerEmailService();
   const consumer = new NotificationEventConsumer(emailService);
-  const scheduler = new DueDateReminderScheduler(new RabbitMQEventProducer());
+  const outboxRelay = new OutboxRelay(eventPublisher);
+  const scheduler = new DueDateReminderScheduler(eventPublisher);
 
-  await consumer.start();
+  try {
+    await rabbitMQ.connect();
+  } catch (error) {
+    logger.warn('RabbitMQ not ready during worker startup; reconnect loop will connect when ready', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    await consumer.start();
+  } catch (error) {
+    logger.warn('RabbitMQ consumer initial subscribe failed; reconnect handler registered', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  outboxRelay.start();
   scheduler.start();
 
   logger.info('TaskFlow standalone RabbitMQ worker is running');
@@ -28,6 +44,7 @@ async function startWorker(): Promise<void> {
   const shutdown = async (signal: string) => {
     logger.info(`Worker received ${signal}, shutting down...`);
     scheduler.stop();
+    outboxRelay.stop();
     await consumer.stop();
     await rabbitMQ.close();
     await disconnectDatabase();

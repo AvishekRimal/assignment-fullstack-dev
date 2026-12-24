@@ -5,6 +5,9 @@ import { Email, UserPublicDTO } from '../user/user.entity';
 import { IUserRepository } from '../user/user.repository';
 import { LoginDTO, RegisterDTO } from './auth.schemas';
 
+// Precomputed dummy bcrypt hash (10 rounds) so unknown emails take similar CPU time to real ones
+const DUMMY_PASSWORD_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+
 export interface AuthResponseDTO {
   accessToken: string;
   user: UserPublicDTO;
@@ -52,6 +55,7 @@ export class AuthService {
     const email = Email.create(input.email);
     const user = await this.userRepository.findByEmailWithAuth(email.value);
     if (!user) {
+      await comparePassword(input.password, DUMMY_PASSWORD_HASH);
       throw new UnauthorizedError('Invalid email or password');
     }
 

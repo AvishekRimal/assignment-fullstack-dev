@@ -6,6 +6,8 @@ import { TaskEntity } from '../src/domains/task/task.entity';
 import { ForbiddenError, ValidationError } from '../src/shared/errors/AppError';
 import { AuthService } from '../src/domains/auth/auth.service';
 import { IUserRepository } from '../src/domains/user/user.repository';
+import { updateProfileSchema } from '../src/domains/user/user.schemas';
+import { escapeLikePattern } from '../src/shared/utils/sql';
 import { TransactionManager } from '../src/config/database';
 import { Transaction } from 'sequelize';
 
@@ -158,5 +160,18 @@ describe('AuthService', () => {
         }),
       /Invalid email or password/
     );
+  });
+});
+
+describe('Security & query helpers', () => {
+  it('escapes LIKE/ILIKE wildcard characters literally', () => {
+    assert.equal(escapeLikePattern('100%_done\\now'), '100\\%\\_done\\\\now');
+  });
+
+  it('restricts avatarUrl to https URLs only', () => {
+    assert.equal(updateProfileSchema.safeParse({ avatarUrl: 'https://cdn.example.com/a.png' }).success, true);
+    assert.equal(updateProfileSchema.safeParse({ avatarUrl: null }).success, true);
+    assert.equal(updateProfileSchema.safeParse({ avatarUrl: 'javascript:alert(1)' }).success, false);
+    assert.equal(updateProfileSchema.safeParse({ avatarUrl: 'http://cdn.example.com/a.png' }).success, false);
   });
 });

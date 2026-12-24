@@ -18,6 +18,7 @@ import { createDashboardRouter } from './domains/dashboard/dashboard.routes';
 export function createApp(container: AppContainer = buildContainer()): Express {
   const app = express();
 
+  app.set('trust proxy', 1);
   app.use(helmet());
   app.use(
     cors({
@@ -44,6 +45,7 @@ export function createApp(container: AppContainer = buildContainer()): Express {
         status: 'ok',
         environment: env.NODE_ENV,
         rabbitmqConnected: rabbitMQ.isConnected(),
+        consumerActive: container.infrastructure.notificationConsumer.isActive(),
         timestamp: new Date().toISOString(),
       },
     });

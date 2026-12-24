@@ -149,7 +149,30 @@ export const swaggerDocument = {
         summary: 'Health check endpoint',
         security: [],
         responses: {
-          '200': { description: 'Service is healthy' },
+          '200': {
+            description: 'Service is healthy',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    success: { type: 'boolean', example: true },
+                    message: { type: 'string', example: 'TaskFlow API is running' },
+                    data: {
+                      type: 'object',
+                      properties: {
+                        status: { type: 'string', example: 'ok' },
+                        environment: { type: 'string', example: 'production' },
+                        rabbitmqConnected: { type: 'boolean', example: true },
+                        consumerActive: { type: 'boolean', example: true },
+                        timestamp: { type: 'string', format: 'date-time' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       },
     },
@@ -166,6 +189,7 @@ export const swaggerDocument = {
           '201': { description: 'User registered; returns JWT accessToken and user profile' },
           '400': { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
           '409': { description: 'Email already registered' },
+          '429': { description: 'Too many authentication attempts', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
         },
       },
     },
@@ -181,6 +205,7 @@ export const swaggerDocument = {
         responses: {
           '200': { description: 'Login successful' },
           '401': { description: 'Invalid credentials' },
+          '429': { description: 'Too many authentication attempts', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
         },
       },
     },

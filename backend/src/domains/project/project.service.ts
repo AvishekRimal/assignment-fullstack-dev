@@ -5,9 +5,12 @@ import {
   NotFoundError,
 } from '../../shared/errors/AppError';
 import { AuthenticatedUser, PaginatedResult } from '../../shared/types/api';
+import { IActivityRepository } from '../activity/activity.repository';
+import { ITaskRepository } from '../task/task.repository';
 import { IUserRepository } from '../user/user.repository';
 import {
   ProjectDetailsDTO,
+  ProjectEntity,
   ProjectListItemDTO,
   ProjectMemberDTO,
 } from './project.entity';
@@ -18,19 +21,22 @@ export class ProjectService {
   constructor(
     private readonly projectRepository: IProjectRepository,
     private readonly userRepository: IUserRepository,
-    private readonly transactionManager: TransactionManager
+    private readonly transactionManager: TransactionManager,
+    private readonly taskRepository?: Pick<ITaskRepository, 'unassignByProjectAndUser'>,
+    private readonly activityRepository?: Pick<IActivityRepository, 'recordMany'>
   ) {}
 
-  public async ensureAccess(projectId: string, user: AuthenticatedUser): Promise<void> {
+  public async ensureAccess(projectId: string, user: AuthenticatedUser): Promise<ProjectEntity> {
     const project = await this.projectRepository.findById(projectId);
     if (!project) {
       throw new NotFoundError('Project not found');
     }
-    if (user.role === 'ADMIN') return;
+    if (user.role === 'ADMIN') return project;
     const isMember = await this.projectRepository.isMember(projectId, user.id);
     if (!isMember) {
       throw new ForbiddenError('You are not a member of this project');
     }
+    return project;
   }
 
   public async createProject(
@@ -166,9 +172,39 @@ export class ProjectService {
       throw new DomainRuleError('The project creator cannot be removed from their own project');
     }
 
-    const removed = await this.transactionManager.runInTransaction((transaction) =>
-      this.projectRepository.removeMember(projectId, targetUserId, transaction)
-    );
+    const removed = await this.transactionManager.runInTransaction(async (transaction) => {
+      const wasRemoved = await this.projectRepository.removeMember(
+        projectId,
+        targetUserId,
+        transaction
+      );
+      if (!wasRemoved) {
+        return false;
+      }
+
+      if (this.taskRepository) {
+        const unassignedTasks = await this.taskRepository.unassignByProjectAndUser(
+          projectId,
+          targetUserId,
+          transaction
+        );
+        if (unassignedTasks.length > 0 && this.activityRepository) {
+          await this.activityRepository.recordMany(
+            unassignedTasks.map((task) => ({
+              taskId: task.id,
+              performedBy: user.id,
+              action: 'UNASSIGNED' as const,
+              previousValue: { assigneeId: targetUserId },
+              newValue: { assigneeId: null },
+              description: 'Task unassigned because member was removed from project',
+            })),
+            transaction
+          );
+        }
+      }
+
+      return true;
+    });
 
     if (!removed) {
       throw new NotFoundError('User is not a member of this project');

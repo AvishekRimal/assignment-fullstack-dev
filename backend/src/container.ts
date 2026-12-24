@@ -3,6 +3,7 @@ import { RabbitMQEventProducer } from './infrastructure/messaging/producer';
 import { NodemailerEmailService } from './infrastructure/messaging/email.service';
 import { NotificationEventConsumer } from './infrastructure/messaging/consumer';
 import { DueDateReminderScheduler } from './infrastructure/messaging/scheduler';
+import { OutboxRelay, SequelizeOutboxStore } from './infrastructure/messaging/outbox';
 
 import { SequelizeUserRepository } from './domains/user/user.repository';
 import { UserService } from './domains/user/user.service';
@@ -23,13 +24,16 @@ import { TaskController } from './domains/task/task.controller';
 
 import { SequelizeNotificationRepository } from './domains/notification/notification.repository';
 import { NotificationService } from './domains/notification/notification.service';
-import { NotificationController } from './domains/notification/notification.routes';
+import { NotificationController } from './domains/notification/notification.controller';
 
-import { DashboardController } from './domains/dashboard/dashboard.routes';
+import { DashboardService } from './domains/dashboard/dashboard.service';
+import { DashboardController } from './domains/dashboard/dashboard.controller';
 
 export function buildContainer() {
   // Infrastructure
   const eventPublisher = new RabbitMQEventProducer();
+  const outboxStore = new SequelizeOutboxStore();
+  const outboxRelay = new OutboxRelay(eventPublisher);
   const emailService = new NodemailerEmailService();
   const notificationConsumer = new NotificationEventConsumer(emailService);
   const dueReminderScheduler = new DueDateReminderScheduler(eventPublisher);
@@ -47,7 +51,9 @@ export function buildContainer() {
   const projectService = new ProjectService(
     projectRepository,
     userRepository,
-    sequelizeTransactionManager
+    sequelizeTransactionManager,
+    taskRepository,
+    activityRepository
   );
   const taskService = new TaskService(
     taskRepository,
@@ -56,9 +62,17 @@ export function buildContainer() {
     activityRepository,
     userRepository,
     sequelizeTransactionManager,
-    eventPublisher
+    outboxStore,
+    () => {
+      void outboxRelay.flush();
+    }
   );
   const notificationService = new NotificationService(notificationRepository);
+  const dashboardService = new DashboardService(
+    projectRepository,
+    taskRepository,
+    notificationRepository
+  );
 
   // Controllers
   const authController = new AuthController(authService);
@@ -66,15 +80,13 @@ export function buildContainer() {
   const projectController = new ProjectController(projectService);
   const taskController = new TaskController(taskService, dueReminderScheduler);
   const notificationController = new NotificationController(notificationService);
-  const dashboardController = new DashboardController(
-    projectRepository,
-    taskRepository,
-    notificationRepository
-  );
+  const dashboardController = new DashboardController(dashboardService);
 
   return {
     infrastructure: {
       eventPublisher,
+      outboxStore,
+      outboxRelay,
       emailService,
       notificationConsumer,
       dueReminderScheduler,

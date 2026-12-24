@@ -1,4 +1,5 @@
 import { Op, Transaction } from 'sequelize';
+import { escapeLikePattern } from '../../shared/utils/sql';
 import {
   UserModel,
   UserProfileModel,
@@ -116,8 +117,8 @@ export class SequelizeUserRepository implements IUserRepository {
     const where = search
       ? {
           [Op.or]: [
-            { name: { [Op.iLike]: `%${search.trim()}%` } },
-            { email: { [Op.iLike]: `%${search.trim()}%` } },
+            { name: { [Op.iLike]: `%${escapeLikePattern(search.trim())}%` } },
+            { email: { [Op.iLike]: `%${escapeLikePattern(search.trim())}%` } },
           ],
         }
       : undefined;

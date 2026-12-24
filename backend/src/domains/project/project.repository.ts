@@ -7,6 +7,7 @@ import {
   UserModel,
 } from '../../infrastructure/database/models';
 import { PaginatedResult } from '../../shared/types/api';
+import { escapeLikePattern } from '../../shared/utils/sql';
 import {
   ProjectDetailsDTO,
   ProjectEntity,
@@ -175,7 +176,7 @@ export class SequelizeProjectRepository implements IProjectRepository {
     }
 
     if (options.search) {
-      const pattern = `%${options.search.trim()}%`;
+      const pattern = `%${escapeLikePattern(options.search.trim())}%`;
       Object.assign(where, {
         [Op.or]: [
           { name: { [Op.iLike]: pattern } },

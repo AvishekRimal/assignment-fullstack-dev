@@ -8,6 +8,7 @@ import { getApiErrorMessage } from '@/api/client';
 import {
   PaginationMeta,
   ProjectListItem,
+  ProjectMember,
   Task,
   TaskPriority,
   TaskStatus,
@@ -44,9 +45,12 @@ export default function TasksPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newProjectId, setNewProjectId] = useState('');
+  const [newProjectMembers, setNewProjectMembers] = useState<ProjectMember[]>([]);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [newStatus, setNewStatus] = useState<TaskStatus>('TODO');
   const [newPriority, setNewPriority] = useState<TaskPriority>('MEDIUM');
+  const [newAssigneeId, setNewAssigneeId] = useState('');
   const [newDueDate, setNewDueDate] = useState('');
 
   useEffect(() => {
@@ -56,6 +60,26 @@ export default function TasksPage() {
       if (pRes.items[0]) setNewProjectId(pRes.items[0].id);
     });
   }, []);
+
+  useEffect(() => {
+    if (!createOpen || !newProjectId) return;
+    let active = true;
+    void projectApi
+      .getById(newProjectId)
+      .then((proj) => {
+        if (!active) return;
+        setNewProjectMembers(proj.members);
+        setNewAssigneeId((prev) =>
+          proj.members.some((m) => m.userId === prev) ? prev : ''
+        );
+      })
+      .catch(() => {
+        if (active) setNewProjectMembers([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, newProjectId]);
 
   const loadTasks = useCallback(async () => {
     setLoading(true);
@@ -105,12 +129,17 @@ export default function TasksPage() {
       await taskApi.createUnderProject(newProjectId, {
         title: newTitle.trim(),
         description: newDesc.trim() || null,
+        status: newStatus,
         priority: newPriority,
+        assigneeId: newAssigneeId || null,
         dueDate: newDueDate ? `${newDueDate}T23:59:59.000Z` : null,
       });
       toast.success('Task created');
       setNewTitle('');
       setNewDesc('');
+      setNewStatus('TODO');
+      setNewPriority('MEDIUM');
+      setNewAssigneeId('');
       setNewDueDate('');
       setCreateOpen(false);
       await loadTasks();
@@ -312,11 +341,32 @@ export default function TasksPage() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Status</label>
+              <select className="input-field" value={newStatus} onChange={(e) => setNewStatus(e.target.value as TaskStatus)}>
+                <option value="TODO">To Do</option>
+                <option value="IN_PROGRESS">In Progress</option>
+                <option value="COMPLETED">Completed</option>
+              </select>
+            </div>
+            <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">Priority</label>
               <select className="input-field" value={newPriority} onChange={(e) => setNewPriority(e.target.value as TaskPriority)}>
                 <option value="LOW">Low</option>
                 <option value="MEDIUM">Medium</option>
                 <option value="HIGH">High</option>
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Assignee</label>
+              <select className="input-field" value={newAssigneeId} onChange={(e) => setNewAssigneeId(e.target.value)}>
+                <option value="">Unassigned</option>
+                {newProjectMembers.map((m) => (
+                  <option key={m.userId} value={m.userId}>
+                    {m.name}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
